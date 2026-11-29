@@ -41,6 +41,28 @@ func (m *mockTx) Commit() error { return nil }
 
 func (m *mockTx) Rollback() error { return nil }
 
+// completeCall records a Complete invocation for assertions.
+type completeCall struct {
+	ExecutionID uuid.UUID
+	ExitCode    int
+	Result      store.ResultRecord
+}
+
+// failCall records a Fail invocation for assertions.
+type failCall struct {
+	ExecutionID uuid.UUID
+	ExitCode    *int
+	ErrMsg      string
+}
+
+// failArtifactCall records a FailArtifact invocation for assertions.
+type failArtifactCall struct {
+	ExecutionID uuid.UUID
+	ExitCode    *int
+	Reason      string
+	Artifact    store.ResultRecord
+}
+
 // Mock Store
 type mockStore struct {
 	// Job Hooks
@@ -62,6 +84,7 @@ type mockStore struct {
 	setVisibleErr              error
 	completeErr                error
 	failErr                    error
+	failArtifactErr            error
 	countRunningExecutionsResp int64
 	countRunningExecutionsErr  error
 	updateCallbackStatusErr    error
@@ -76,6 +99,11 @@ type mockStore struct {
 	capturedLimit        int
 	capturedVisibleAfter time.Time
 	capturedPriority     int
+
+	// Captured terminal-result calls from InternalUpdateResult.
+	capturedComplete      []completeCall
+	capturedFails         []failCall
+	capturedFailArtifacts []failArtifactCall
 
 	dequeueBatchResp []store.QueueItem
 	dequeueBatchErr  error
@@ -154,12 +182,19 @@ func (m *mockStore) SetVisibleAfter(ctx context.Context, tx store.DBTransaction,
 	return m.setVisibleErr
 }
 
-func (m *mockStore) Complete(ctx context.Context, tx store.DBTransaction, executionID uuid.UUID, exitCode int, result json.RawMessage) error {
+func (m *mockStore) Complete(ctx context.Context, tx store.DBTransaction, executionID uuid.UUID, exitCode int, result store.ResultRecord) error {
+	m.capturedComplete = append(m.capturedComplete, completeCall{ExecutionID: executionID, ExitCode: exitCode, Result: result})
 	return m.completeErr
 }
 
 func (m *mockStore) Fail(ctx context.Context, tx store.DBTransaction, executionID uuid.UUID, exitCode *int, errMsg string) error {
+	m.capturedFails = append(m.capturedFails, failCall{ExecutionID: executionID, ExitCode: exitCode, ErrMsg: errMsg})
 	return m.failErr
+}
+
+func (m *mockStore) FailArtifact(ctx context.Context, tx store.DBTransaction, executionID uuid.UUID, exitCode *int, reason string, artifact store.ResultRecord) error {
+	m.capturedFailArtifacts = append(m.capturedFailArtifacts, failArtifactCall{ExecutionID: executionID, ExitCode: exitCode, Reason: reason, Artifact: artifact})
+	return m.failArtifactErr
 }
 
 func (m *mockStore) Count(ctx context.Context) (int64, error) {

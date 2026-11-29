@@ -30,19 +30,24 @@ func TestGetExecutionByID_Success(t *testing.T) {
 	startedAt := time.Now().Add(-5 * time.Minute)
 	completedAt := time.Now().Add(-4 * time.Minute)
 	now := time.Now()
+	resultStatus := store.ResultStatusValid
+	resultHash := "abc123"
+	resultBytes := 11
 
-	mock.ExpectQuery(`SELECT \* FROM executions WHERE id = \$1`).
+	mock.ExpectQuery(`SELECT id, job_id, tenant_id, status, priority, attempt, exit_code,\s+error_message, retried_from, created_at, scheduled_at, started_at,\s+finished_at, result, callback_url, callback_headers, callback_status,\s+result_status, result_error, result_hash, result_bytes\s+FROM executions WHERE id = \$1`).
 		WithArgs(executionID).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "job_id", "tenant_id", "status", "priority", "attempt",
 			"exit_code", "error_message", "retried_from",
-			"scheduled_at", "created_at", "started_at", "finished_at", "result",
+			"created_at", "scheduled_at", "started_at", "finished_at", "result",
 			"callback_url", "callback_headers", "callback_status",
+			"result_status", "result_error", "result_hash", "result_bytes",
 		}).AddRow(
 			executionID, jobID, tenantID, "SUCCEEDED", 61, 1,
 			exitCode, errMsg, nil,
-			now, now, startedAt, completedAt, []byte(nil),
+			now, now, startedAt, completedAt, []byte(`{"score":42}`),
 			callbackURL, callbackHeaders, callbackStatus,
+			resultStatus, nil, resultHash, resultBytes,
 		))
 
 	execution, err := s.GetExecutionByID(ctx, executionID)
@@ -83,6 +88,15 @@ func TestGetExecutionByID_Success(t *testing.T) {
 	if *execution.CallbackStatus != callbackStatus {
 		t.Errorf("got CallbackStatus %v, want %v", execution.CallbackStatus, callbackStatus)
 	}
+	if execution.ResultStatus == nil || *execution.ResultStatus != resultStatus {
+		t.Errorf("got ResultStatus %v, want %v", execution.ResultStatus, resultStatus)
+	}
+	if execution.ResultHash == nil || *execution.ResultHash != resultHash {
+		t.Errorf("got ResultHash %v, want %v", execution.ResultHash, resultHash)
+	}
+	if execution.ResultBytes == nil || *execution.ResultBytes != resultBytes {
+		t.Errorf("got ResultBytes %v, want %v", execution.ResultBytes, resultBytes)
+	}
 
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("unfulfilled expectations: %v", err)
@@ -96,7 +110,7 @@ func TestGetExecutionByID_NotFound(t *testing.T) {
 	ctx := context.Background()
 	executionID := uuid.New()
 
-	mock.ExpectQuery(`SELECT \* FROM executions WHERE id = \$1`).
+	mock.ExpectQuery(`SELECT id, job_id, tenant_id, status, priority, attempt, exit_code,`).
 		WithArgs(executionID).
 		WillReturnError(sql.ErrNoRows)
 
@@ -116,7 +130,7 @@ func TestGetExecutionByID_DatabaseError(t *testing.T) {
 	ctx := context.Background()
 	executionID := uuid.New()
 
-	mock.ExpectQuery(`SELECT \* FROM executions WHERE id = \$1`).
+	mock.ExpectQuery(`SELECT id, job_id, tenant_id, status, priority, attempt, exit_code,`).
 		WithArgs(executionID).
 		WillReturnError(sql.ErrConnDone)
 

@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	storepkg "jobplane/internal/store"
+
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/google/uuid"
 )
@@ -272,18 +274,86 @@ func TestComplete_Success(t *testing.T) {
 	ctx := context.Background()
 	executionID := uuid.New()
 	exitCode := 0
+	record := storepkg.ResultRecord{
+		Status: storepkg.ResultStatusValid,
+		Hash:   "abc123",
+		Bytes:  11,
+		Data:   json.RawMessage(`{"score":42}`),
+	}
 
 	mock.ExpectExec(`DELETE FROM execution_queue`).
 		WithArgs(executionID).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	mock.ExpectExec(`UPDATE executions`).
-		WithArgs("SUCCEEDED", exitCode, sqlmock.AnyArg(), executionID).
+		WithArgs("SUCCEEDED", exitCode, []byte(record.Data), record.Status, nil, record.Hash, record.Bytes, executionID).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
-	err := store.Complete(ctx, nil, executionID, exitCode, nil)
+	err := store.Complete(ctx, nil, executionID, exitCode, record)
 	if err != nil {
 		t.Fatalf("Complete failed: %v", err)
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+func TestComplete_MissingArtifact(t *testing.T) {
+	store, mock := newMockStore(t)
+	defer store.db.Close()
+
+	ctx := context.Background()
+	executionID := uuid.New()
+	record := storepkg.ResultRecord{
+		Status: storepkg.ResultStatusMissing,
+		Reason: "result.json not found",
+	}
+
+	mock.ExpectExec(`DELETE FROM execution_queue`).
+		WithArgs(executionID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	// Missing artifact: NULL data/hash/bytes, reason persisted, still SUCCEEDED
+	// because the artifact was optional.
+	mock.ExpectExec(`UPDATE executions`).
+		WithArgs("SUCCEEDED", 0, nil, record.Status, record.Reason, nil, nil, executionID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	if err := store.Complete(ctx, nil, executionID, 0, record); err != nil {
+		t.Fatalf("Complete failed: %v", err)
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+func TestFailArtifact_Terminal(t *testing.T) {
+	store, mock := newMockStore(t)
+	defer store.db.Close()
+
+	ctx := context.Background()
+	executionID := uuid.New()
+	reason := "required result artifact not satisfied: result.json not found"
+	artifact := storepkg.ResultRecord{
+		Status: storepkg.ResultStatusMissing,
+		Reason: "result.json not found",
+	}
+
+	// No retry query: FailArtifact goes straight to the DLQ.
+	mock.ExpectExec(`INSERT INTO execution_dlq`).
+		WithArgs(reason, executionID).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec(`DELETE FROM execution_queue`).
+		WithArgs(executionID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE executions`).
+		WithArgs("FAILED", nil, reason, artifact.Status, artifact.Reason, nil, nil, executionID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	if err := store.FailArtifact(ctx, nil, executionID, nil, reason, artifact); err != nil {
+		t.Fatalf("FailArtifact failed: %v", err)
 	}
 
 	if err := mock.ExpectationsWereMet(); err != nil {

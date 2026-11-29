@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"jobplane/internal/controller/middleware"
+	"jobplane/internal/result"
 	"jobplane/internal/store"
 	"jobplane/pkg/api"
 	"net/http"
@@ -37,6 +38,24 @@ func (h *Handlers) CreateJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Validate the operator-supplied contract before persisting anything, so an
+	// unsupported schema or out-of-range size is reported at job creation rather
+	// than silently mis-validating artifacts later.
+	contract, err := result.ParseContract(req.ResultContract)
+	if err != nil {
+		h.httpError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	var storedContract json.RawMessage
+	if contract != nil {
+		normalized, err := json.Marshal(contract)
+		if err != nil {
+			h.httpError(w, "Invalid result contract", http.StatusBadRequest)
+			return
+		}
+		storedContract = normalized
+	}
+
 	tenant, ok := middleware.TenantFromContext(ctx)
 	if !ok {
 		h.httpError(w, "Unauthorized", http.StatusUnauthorized)
@@ -64,6 +83,7 @@ func (h *Handlers) CreateJob(w http.ResponseWriter, r *http.Request) {
 		Priority:        req.Priority,
 		CallbackURL:     callbackURL,
 		CallbackHeaders: callbackHeaders,
+		ResultContract:  storedContract,
 		CreatedAt:       time.Now().UTC(),
 	}
 

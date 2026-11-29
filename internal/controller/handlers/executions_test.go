@@ -285,6 +285,7 @@ func TestInternalUpdateResult(t *testing.T) {
 		mockSetup      func(*mockStore)
 		expectedStatus int
 		expectWebhook  bool
+		verify         func(*testing.T, *mockStore)
 	}{
 		{
 			name:        "Success - Completed with callback",
@@ -294,11 +295,21 @@ func TestInternalUpdateResult(t *testing.T) {
 				m.getExecutionResp = &store.Execution{
 					ID:          executionID,
 					CallbackURL: &callbackURL,
-					Status:      store.ExecutionStatusCompleted,
+					Status:      store.ExecutionStatusRunning,
 				}
 			},
 			expectedStatus: http.StatusOK,
 			expectWebhook:  true,
+			verify: func(t *testing.T, m *mockStore) {
+				if len(m.capturedComplete) != 1 {
+					t.Fatalf("expected 1 Complete call, got %d", len(m.capturedComplete))
+				}
+				// Legacy payload without a result: artifact recorded as MISSING,
+				// but the job still succeeds because the artifact is optional.
+				if m.capturedComplete[0].Result.Status != store.ResultStatusMissing {
+					t.Errorf("expected artifact status MISSING, got %q", m.capturedComplete[0].Result.Status)
+				}
+			},
 		},
 		{
 			name:        "Success - Completed without callback",
@@ -307,25 +318,218 @@ func TestInternalUpdateResult(t *testing.T) {
 			mockSetup: func(m *mockStore) {
 				m.getExecutionResp = &store.Execution{
 					ID:     executionID,
-					Status: store.ExecutionStatusCompleted,
+					Status: store.ExecutionStatusRunning,
 				}
 			},
 			expectedStatus: http.StatusOK,
 			expectWebhook:  false,
 		},
 		{
-			name:        "Success - Failed with callback",
+			name:        "Success - Valid artifact",
+			executionID: executionID.String(),
+			body:        `{"exit_code": 0, "error": "", "result": {"score": 42}, "result_status": "VALID"}`,
+			mockSetup: func(m *mockStore) {
+				m.getExecutionResp = &store.Execution{
+					ID:     executionID,
+					Status: store.ExecutionStatusRunning,
+				}
+			},
+			expectedStatus: http.StatusOK,
+			verify: func(t *testing.T, m *mockStore) {
+				if len(m.capturedComplete) != 1 {
+					t.Fatalf("expected 1 Complete call, got %d", len(m.capturedComplete))
+				}
+				rec := m.capturedComplete[0].Result
+				if rec.Status != store.ResultStatusValid {
+					t.Errorf("expected VALID, got %q", rec.Status)
+				}
+				if rec.Hash == "" {
+					t.Error("expected a non-empty artifact hash")
+				}
+				if len(rec.Data) == 0 {
+					t.Error("expected artifact data for a VALID artifact")
+				}
+			},
+		},
+		{
+			// A legacy acknowledgement serializes an absent result as the
+			// literal JSON "null". That must be treated as MISSING, not a valid
+			// null document.
+			name:        "Success - legacy acknowledgement with null result",
+			executionID: executionID.String(),
+			body:        `{"exit_code": 0, "error": "", "result": null}`,
+			mockSetup: func(m *mockStore) {
+				m.getExecutionResp = &store.Execution{
+					ID:     executionID,
+					Status: store.ExecutionStatusRunning,
+				}
+			},
+			expectedStatus: http.StatusOK,
+			verify: func(t *testing.T, m *mockStore) {
+				if len(m.capturedComplete) != 1 {
+					t.Fatalf("expected 1 Complete call, got %d", len(m.capturedComplete))
+				}
+				if m.capturedComplete[0].Result.Status != store.ResultStatusMissing {
+					t.Errorf("expected MISSING, got %q", m.capturedComplete[0].Result.Status)
+				}
+				if len(m.capturedComplete[0].Result.Data) != 0 {
+					t.Error("null result must not be published as data")
+				}
+			},
+		},
+		{
+			name:        "Success - Failed execution with callback",
 			executionID: executionID.String(),
 			body:        `{"exit_code": 1, "error": "process crashed"}`,
 			mockSetup: func(m *mockStore) {
 				m.getExecutionResp = &store.Execution{
 					ID:          executionID,
 					CallbackURL: &callbackURL,
-					Status:      store.ExecutionStatusFailed,
+					Status:      store.ExecutionStatusRunning,
 				}
 			},
 			expectedStatus: http.StatusOK,
 			expectWebhook:  true,
+			verify: func(t *testing.T, m *mockStore) {
+				if len(m.capturedFails) != 1 {
+					t.Fatalf("expected 1 Fail call, got %d", len(m.capturedFails))
+				}
+				if m.capturedFails[0].ErrMsg != "process crashed" {
+					t.Errorf("got error %q, want %q", m.capturedFails[0].ErrMsg, "process crashed")
+				}
+			},
+		},
+		{
+			name:        "Required artifact missing - terminal artifact failure",
+			executionID: executionID.String(),
+			body:        `{"exit_code": 0, "error": ""}`,
+			mockSetup: func(m *mockStore) {
+				m.getExecutionResp = &store.Execution{
+					ID:     executionID,
+					JobID:  uuid.New(),
+					Status: store.ExecutionStatusRunning,
+				}
+				m.getJobByIDResp = &store.Job{
+					ID:             m.getExecutionResp.JobID,
+					ResultContract: json.RawMessage(`{"required": true}`),
+				}
+			},
+			expectedStatus: http.StatusOK,
+			verify: func(t *testing.T, m *mockStore) {
+				if len(m.capturedComplete) != 0 {
+					t.Fatalf("required artifact missing must not Complete, got %d calls", len(m.capturedComplete))
+				}
+				if len(m.capturedFailArtifacts) != 1 {
+					t.Fatalf("expected 1 FailArtifact call, got %d", len(m.capturedFailArtifacts))
+				}
+				fa := m.capturedFailArtifacts[0]
+				if fa.Artifact.Status != store.ResultStatusMissing {
+					t.Errorf("expected artifact status MISSING, got %q", fa.Artifact.Status)
+				}
+				if fa.Reason == "" {
+					t.Error("expected a clear failure reason")
+				}
+			},
+		},
+		{
+			name:        "Required artifact invalid JSON - terminal artifact failure",
+			executionID: executionID.String(),
+			body:        `{"exit_code": 0, "error": "", "result": "not-an-object", "result_status": "VALID"}`,
+			mockSetup: func(m *mockStore) {
+				m.getExecutionResp = &store.Execution{
+					ID:     executionID,
+					JobID:  uuid.New(),
+					Status: store.ExecutionStatusRunning,
+				}
+				m.getJobByIDResp = &store.Job{
+					ID:             m.getExecutionResp.JobID,
+					ResultContract: json.RawMessage(`{"required": true, "schema": {"type": "object"}}`),
+				}
+			},
+			expectedStatus: http.StatusOK,
+			verify: func(t *testing.T, m *mockStore) {
+				if len(m.capturedFailArtifacts) != 1 {
+					t.Fatalf("expected 1 FailArtifact call, got %d", len(m.capturedFailArtifacts))
+				}
+				if m.capturedFailArtifacts[0].Artifact.Status != store.ResultStatusInvalid {
+					t.Errorf("expected INVALID, got %q", m.capturedFailArtifacts[0].Artifact.Status)
+				}
+			},
+		},
+		{
+			// The worker reports a contract failure as exit_code 0 plus an
+			// error message. That must be routed to the terminal FailArtifact
+			// path, not the retriable Fail path, or a malformed artifact would
+			// be retried forever.
+			name:        "Required artifact missing - worker-reported error stays terminal",
+			executionID: executionID.String(),
+			body:        `{"exit_code": 0, "error": "required result artifact not satisfied: result.json not found", "result_status": "MISSING", "result_reason": "result.json not found"}`,
+			mockSetup: func(m *mockStore) {
+				m.getExecutionResp = &store.Execution{
+					ID:     executionID,
+					JobID:  uuid.New(),
+					Status: store.ExecutionStatusRunning,
+				}
+				m.getJobByIDResp = &store.Job{
+					ID:             m.getExecutionResp.JobID,
+					ResultContract: json.RawMessage(`{"required": true}`),
+				}
+			},
+			expectedStatus: http.StatusOK,
+			verify: func(t *testing.T, m *mockStore) {
+				if len(m.capturedFails) != 0 {
+					t.Fatalf("contract violation must not use retriable Fail, got %d calls", len(m.capturedFails))
+				}
+				if len(m.capturedFailArtifacts) != 1 {
+					t.Fatalf("expected 1 FailArtifact call, got %d", len(m.capturedFailArtifacts))
+				}
+				fa := m.capturedFailArtifacts[0]
+				if fa.Artifact.Status != store.ResultStatusMissing {
+					t.Errorf("expected artifact status MISSING, got %q", fa.Artifact.Status)
+				}
+			},
+		},
+		{
+			name:        "Idempotent repeat - already finalized with same artifact",
+			executionID: executionID.String(),
+			body:        `{"exit_code": 0, "error": ""}`,
+			mockSetup: func(m *mockStore) {
+				status := store.ResultStatusMissing
+				m.getExecutionResp = &store.Execution{
+					ID:           executionID,
+					Status:       store.ExecutionStatusCompleted,
+					ResultStatus: &status,
+				}
+			},
+			expectedStatus: http.StatusOK,
+			expectWebhook:  false,
+			verify: func(t *testing.T, m *mockStore) {
+				if len(m.capturedComplete) != 0 {
+					t.Errorf("idempotent repeat must not re-publish, got %d Complete calls", len(m.capturedComplete))
+				}
+			},
+		},
+		{
+			name:        "Conflict - already finalized with a different artifact",
+			executionID: executionID.String(),
+			body:        `{"exit_code": 0, "error": "", "result": {"score": 1}, "result_status": "VALID"}`,
+			mockSetup: func(m *mockStore) {
+				status := store.ResultStatusValid
+				hash := "deadbeef"
+				m.getExecutionResp = &store.Execution{
+					ID:           executionID,
+					Status:       store.ExecutionStatusCompleted,
+					ResultStatus: &status,
+					ResultHash:   &hash,
+				}
+			},
+			expectedStatus: http.StatusConflict,
+			expectWebhook:  false,
+			verify: func(t *testing.T, m *mockStore) {
+				if len(m.capturedComplete) != 0 {
+					t.Errorf("conflicting ack must not publish, got %d Complete calls", len(m.capturedComplete))
+				}
+			},
 		},
 		{
 			name:           "Invalid UUID",
@@ -383,8 +587,8 @@ func TestInternalUpdateResult(t *testing.T) {
 			mux.ServeHTTP(rr, req)
 
 			if rr.Code != tt.expectedStatus {
-				t.Errorf("handler returned wrong status code: got %v want %v",
-					rr.Code, tt.expectedStatus)
+				t.Errorf("handler returned wrong status code: got %v want %v body: %s",
+					rr.Code, tt.expectedStatus, rr.Body.String())
 			}
 
 			// Give the goroutine a moment to fire
@@ -395,6 +599,10 @@ func TestInternalUpdateResult(t *testing.T) {
 			}
 			if !tt.expectWebhook && wd.called() > 0 {
 				t.Error("expected no webhook trigger, but it was called")
+			}
+
+			if tt.verify != nil {
+				tt.verify(t, mock)
 			}
 		})
 	}

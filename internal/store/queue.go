@@ -19,12 +19,19 @@ type Queue interface {
 	// Returns nil slice if queue is empty.
 	DequeueBatch(ctx context.Context, tenantIDs []uuid.UUID, limit int) ([]QueueItem, error)
 
-	// Complete marks execution as SUCCEEDED/COMPLETED and saves the exit code.
-	Complete(ctx context.Context, tx DBTransaction, executionID uuid.UUID, exitCode int, result json.RawMessage) error
+	// Complete marks execution as SUCCEEDED/COMPLETED and saves the exit code
+	// and the accepted result artifact.
+	Complete(ctx context.Context, tx DBTransaction, executionID uuid.UUID, exitCode int, result ResultRecord) error
 
 	// Fail marks execution as FAILED.
 	// If retries are exhausted, it saves the errMsg.
 	Fail(ctx context.Context, tx DBTransaction, executionID uuid.UUID, exitCode *int, errMsg string) error
+
+	// FailArtifact marks an execution FAILED because its result artifact
+	// violated the contract. This is a terminal outcome: it is not retried
+	// (an identical run would produce an identical artifact) and the reason is
+	// persisted for operators. The artifact status/reason/hash are recorded.
+	FailArtifact(ctx context.Context, tx DBTransaction, executionID uuid.UUID, exitCode *int, reason string, artifact ResultRecord) error
 
 	// SetVisibleAfter extends the visibility timeout (heartbeat).
 	SetVisibleAfter(ctx context.Context, tx DBTransaction, executionID uuid.UUID, visibleAfter time.Time) error
@@ -41,4 +48,16 @@ type Queue interface {
 type QueueItem struct {
 	ExecutionID uuid.UUID
 	Payload     json.RawMessage
+}
+
+// ResultRecord is the artifact outcome that is persisted with an execution.
+//
+// Status is always one of MISSING/INVALID/VALID. Data is non-nil only for VALID.
+// Hash identifies the exact artifact bytes; Reason explains MISSING/INVALID.
+type ResultRecord struct {
+	Status string
+	Reason string
+	Hash   string
+	Bytes  int
+	Data   json.RawMessage
 }

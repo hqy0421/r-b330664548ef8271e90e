@@ -1,7 +1,10 @@
 package cmd
 
 import (
+	"encoding/json"
+	"fmt"
 	"jobplane/pkg/api"
+	"os"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -23,6 +26,8 @@ Example:
 		command, _ := flags.GetStringArray("command")
 		timeout, _ := flags.GetInt("timeout")
 		priority, _ := flags.GetInt("priority")
+		contractJSON, _ := flags.GetString("result-contract")
+		resultFile, _ := flags.GetString("result-file")
 
 		url := viper.GetString("url")
 		token := viper.GetString("token")
@@ -47,6 +52,12 @@ Example:
 			return
 		}
 
+		contract, err := readResultContract(contractJSON, resultFile)
+		if err != nil {
+			cmd.Printf("Error: %v\n", err)
+			return
+		}
+
 		client := NewJobClient(url, token)
 		req := api.CreateJobRequest{
 			Name:           name,
@@ -54,6 +65,7 @@ Example:
 			Command:        command,
 			DefaultTimeout: timeout,
 			Priority:       priority,
+			ResultContract: contract,
 		}
 
 		result, err := client.CreateJob(req)
@@ -67,7 +79,32 @@ Example:
 		}
 
 		cmd.Printf("✓ Job created!\nID: %s\nName: %s\n", result.JobID, name)
+		if len(contract) > 0 {
+			cmd.Printf("Result contract: %s\n", string(contract))
+		}
 	},
+}
+
+// readResultContract resolves the --result-contract / --result-file flags into
+// the raw JSON contract sent to the API. Both flags are mutually exclusive.
+func readResultContract(inline, file string) (json.RawMessage, error) {
+	if inline != "" && file != "" {
+		return nil, fmt.Errorf("--result-contract and --result-file are mutually exclusive")
+	}
+	if file != "" {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read --result-file: %w", err)
+		}
+		return json.RawMessage(data), nil
+	}
+	if inline != "" {
+		if !json.Valid([]byte(inline)) {
+			return nil, fmt.Errorf("--result-contract is not valid JSON")
+		}
+		return json.RawMessage(inline), nil
+	}
+	return nil, nil
 }
 
 func init() {
@@ -77,6 +114,8 @@ func init() {
 	flags.StringArrayP("command", "c", []string{}, "Command to execute (required)")
 	flags.Int("timeout", 0, "Default timeout in seconds (optional)")
 	flags.IntP("priority", "p", 0, "Job priority (higher is more urgent)")
+	flags.String("result-contract", "", "Inline JSON result contract (see docs)")
+	flags.String("result-file", "", "Path to a JSON file containing the result contract")
 
 	rootCmd.AddCommand(createCmd)
 }

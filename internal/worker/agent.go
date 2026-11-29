@@ -11,12 +11,11 @@ import (
 	"math"
 	"math/rand/v2"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	resultpkg "jobplane/internal/result"
 	"jobplane/internal/store"
 	"jobplane/internal/worker/runtime"
 	"jobplane/pkg/api"
@@ -362,15 +361,39 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 	// Update Queue
 	if result.ExitCode == 0 {
 		log.Printf("Execution %s completed successfully", execID)
-		status = "success" // This will be captured by the deferred function
 
-		execResult, err := a.getResultFromFile(handle)
-		if err != nil {
-			log.Printf("Failed to get result from file: %v", err)
-			// TODO: decide if this is a failure or not
+		contract, contractErr := resultpkg.ParseContract(jobDef.ResultContract)
+		if contractErr != nil {
+			// A stored contract should have been validated at creation time. If
+			// it is unreadable, treat the artifact as optional rather than
+			// silently failing every run of the job.
+			log.Printf("Execution %s: ignoring invalid stored result contract: %v", execID, contractErr)
+			contract = nil
 		}
 
-		a.sendResultWithResult(context.Background(), execID, &result.ExitCode, "", execResult)
+		artifact := resultpkg.Evaluate(contract, handle.ResultDir())
+		span.SetAttributes(attribute.String("result.status", string(artifact.Status)))
+		log.Printf("Execution %s result artifact: status=%s bytes=%d reason=%q",
+			execID, artifact.Status, artifact.Bytes, artifact.Reason)
+
+		if contract.IsRequired() && artifact.Status != resultpkg.StatusValid {
+			// The job ran to completion but did not produce the artifact the
+			// operator required. This is a terminal, non-retriable failure: a
+			// rerun would produce the same missing/invalid artifact.
+			log.Printf("Execution %s failed the result contract: %s", execID, artifact.Reason)
+			// status stays "failure" for metrics.
+			a.sendResultFull(context.Background(), execID, &result.ExitCode,
+				"required result artifact not satisfied: "+artifact.Reason,
+				nil, string(artifact.Status), artifact.Reason)
+			return
+		}
+
+		// Optional artifact (or a satisfied required one): the job's exit code
+		// governs success. A missing/invalid optional artifact is recorded, not
+		// fatal, so existing jobs keep their success semantics.
+		status = "success"
+		a.sendResultFull(context.Background(), execID, &result.ExitCode, "",
+			artifact.Data, string(artifact.Status), artifact.Reason)
 	} else {
 		log.Printf("Execution %s failed with code %d", execID, result.ExitCode)
 		errorMessage := fmt.Sprintf("Exit code %d", result.ExitCode)
@@ -383,45 +406,26 @@ func (a *Agent) processItem(ctx context.Context, execID uuid.UUID, payload json.
 	}
 }
 
-func (a *Agent) getResultFromFile(handle runtime.Handle) (json.RawMessage, error) {
-	resultDir := handle.ResultDir()
-	if resultDir == "" {
-		return nil, nil // Runtime doesn't support result collection
-	}
-	resultFile := filepath.Join(resultDir, "result.json")
-	resultData, err := os.ReadFile(resultFile)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			log.Printf("Failed to read result file: %v", err)
-		}
-		return nil, err
-	}
-
-	if len(resultData) > 1<<20 {
-		log.Printf("Result file exceeds 1MB (%d bytes), skipping", len(resultData))
-		return nil, nil
-	}
-
-	var execResult json.RawMessage
-	if err := json.Unmarshal(resultData, &execResult); err != nil {
-		log.Printf("Invalid JSON in result file: %v", err)
-		return nil, err
-	}
-
-	return execResult, nil
-}
-
 func (a *Agent) sendResult(ctx context.Context, executionID uuid.UUID, exitCode *int, errMsg string) error {
-	return a.sendResultWithResult(ctx, executionID, exitCode, errMsg, nil)
+	return a.sendResultFull(ctx, executionID, exitCode, errMsg, nil, "", "")
 }
 
-func (a *Agent) sendResultWithResult(ctx context.Context, executionID uuid.UUID, exitCode *int, errMsg string, result json.RawMessage) error {
+// sendResultFull reports the terminal outcome of an execution to the controller,
+// including the result-artifact verdict when the execution collected one.
+//
+// The worker deliberately sends only the artifact status and the bytes of a
+// VALID artifact. MISSING/INVALID verdicts travel as a status + reason so the
+// controller can record exactly why the artifact was not usable without ever
+// persisting a partial or out-of-contract artifact.
+func (a *Agent) sendResultFull(ctx context.Context, executionID uuid.UUID, exitCode *int, errMsg string, resultData json.RawMessage, resultStatus, resultReason string) error {
 	url := fmt.Sprintf("%s/internal/executions/%s/result", a.config.ControllerURL, executionID)
 
 	body := api.ExecutionResultRequest{
-		ExitCode: exitCode,
-		Error:    errMsg,
-		Result:   result,
+		ExitCode:     exitCode,
+		Error:        errMsg,
+		Result:       resultData,
+		ResultStatus: resultStatus,
+		ResultReason: resultReason,
 	}
 	reqBody, _ := json.Marshal(body)
 	resp, err := a.doWithRetry(ctx, http.MethodPut, url, reqBody)

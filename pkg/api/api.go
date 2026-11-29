@@ -46,6 +46,19 @@ type CreateJobRequest struct {
 	Priority        int               `json:"priority,omitempty"`
 	CallbackURL     *string           `json:"callback_url,omitempty"`
 	CallbackHeaders map[string]string `json:"callback_headers,omitempty"`
+
+	// ResultContract is the operator-supplied expectation for the job's result
+	// artifact (result.json). It is stored verbatim (after validation) and
+	// enforced by the worker and the controller.
+	//
+	// Omitted or null means the artifact is optional and only needs to be valid
+	// JSON, preserving the semantics of jobs created before contracts.
+	//
+	// Supported shape:
+	//   {"required": bool, "max_bytes": int, "schema": { ... }}
+	// where schema is a small JSON-Schema subset (type, required, properties,
+	// items, enum, minimum, maximum).
+	ResultContract json.RawMessage `json:"result_contract,omitempty"`
 }
 
 // CreateJobResponse is the response body after submitting a job.
@@ -77,25 +90,45 @@ type JobStatusResponse struct {
 
 // ExecutionResponse represents an execution in API responses.
 type ExecutionResponse struct {
-	ID             string          `json:"id"`
-	Status         string          `json:"status"`
-	Priority       int             `json:"priority"`
-	Attempt        int             `json:"attempt"`
-	ScheduledAt    *time.Time      `json:"scheduled_at"`
-	StartedAt      *time.Time      `json:"started_at,omitempty"`
-	CompletedAt    *time.Time      `json:"completed_at,omitempty"`
-	ExitCode       *int            `json:"exit_code,omitempty"`
-	Error          *string         `json:"error,omitempty"`
-	Result         json.RawMessage `json:"result,omitempty"`
-	CallbackURL    *string         `json:"callback_url,omitempty"`
-	CallbackStatus string          `json:"callback_status,omitempty"`
+	ID          string          `json:"id"`
+	Status      string          `json:"status"`
+	Priority    int             `json:"priority"`
+	Attempt     int             `json:"attempt"`
+	ScheduledAt *time.Time      `json:"scheduled_at"`
+	StartedAt   *time.Time      `json:"started_at,omitempty"`
+	CompletedAt *time.Time      `json:"completed_at,omitempty"`
+	ExitCode    *int            `json:"exit_code,omitempty"`
+	Error       *string         `json:"error,omitempty"`
+	Result      json.RawMessage `json:"result,omitempty"`
+	// ResultStatus distinguishes a missing / invalid / valid artifact
+	// (MISSING, INVALID, VALID). Empty means the execution never collected an
+	// artifact (for example it never started).
+	ResultStatus string `json:"result_status,omitempty"`
+	// ResultError is the reason a non-VALID artifact was rejected.
+	ResultError *string `json:"result_error,omitempty"`
+	// ResultHash is the SHA-256 of the accepted artifact, the artifact identity.
+	ResultHash     string  `json:"result_hash,omitempty"`
+	CallbackURL    *string `json:"callback_url,omitempty"`
+	CallbackStatus string  `json:"callback_status,omitempty"`
 }
 
 // ExecutionResultRequest represents the result of an execution
 type ExecutionResultRequest struct {
 	ExitCode *int            `json:"exit_code"`
 	Error    string          `json:"error"`
-	Result   json.RawMessage `json:"result"`
+	Result   json.RawMessage `json:"result,omitempty"`
+
+	// ResultStatus is the worker's verdict for the artifact it collected from
+	// the runtime (MISSING, INVALID, VALID). The controller re-validates VALID
+	// payloads against the job contract before publishing them, so a buggy or
+	// compromised worker cannot inject an artifact that violates the contract.
+	//
+	// Omitted means "legacy worker": the controller derives the verdict from
+	// Result alone (bytes present => evaluate, absent => MISSING).
+	ResultStatus string `json:"result_status,omitempty"`
+	// ResultReason explains a MISSING/INVALID artifact (for example
+	// "result.json exceeds the maximum artifact size").
+	ResultReason string `json:"result_reason,omitempty"`
 }
 
 // DequeueRequest represents the payload sent by a worker to claim new jobs.
@@ -168,8 +201,13 @@ type WebhookPayload struct {
 	Status      string          `json:"status"`
 	ExitCode    *int            `json:"exit_code,omitempty"`
 	Result      json.RawMessage `json:"result,omitempty"`
-	Duration    int64           `json:"duration"`
-	Timestamp   time.Time       `json:"timestamp"`
+	// ResultStatus / ResultError let consumers distinguish a missing artifact
+	// (MISSING) from a rejected one (INVALID) from a usable one (VALID) without
+	// inspecting Result.
+	ResultStatus string    `json:"result_status,omitempty"`
+	ResultError  string    `json:"result_error,omitempty"`
+	Duration     int64     `json:"duration"`
+	Timestamp    time.Time `json:"timestamp"`
 }
 
 // Priority levels for job execution

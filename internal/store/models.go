@@ -32,7 +32,11 @@ type Job struct {
 	Priority        int
 	CallbackURL     *string
 	CallbackHeaders json.RawMessage
-	CreatedAt       time.Time
+	// ResultContract is the operator-supplied expectation for the job's result
+	// artifact. NULL means the artifact is optional and only needs to be valid
+	// JSON, which preserves the semantics of jobs created before contracts.
+	ResultContract json.RawMessage
+	CreatedAt      time.Time
 }
 
 // Execution represents a single execution attempt of a job.
@@ -51,10 +55,20 @@ type Execution struct {
 	CallbackHeaders json.RawMessage
 	CallbackStatus  *string
 	Result          json.RawMessage
-	ScheduledAt     *time.Time
-	CreatedAt       time.Time
-	StartedAt       *time.Time
-	CompletedAt     *time.Time
+	// ResultStatus is the outcome of evaluating the result artifact
+	// (MISSING/INVALID/VALID). Nil until an artifact has been evaluated.
+	ResultStatus *string
+	// ResultError is the human-readable reason an artifact was MISSING/INVALID.
+	ResultError *string
+	// ResultHash is the SHA-256 of the exact accepted artifact bytes. It is the
+	// artifact identity used to keep acknowledgement retries idempotent.
+	ResultHash *string
+	// ResultBytes is the size of the accepted artifact.
+	ResultBytes *int
+	ScheduledAt *time.Time
+	CreatedAt   time.Time
+	StartedAt   *time.Time
+	CompletedAt *time.Time
 }
 
 type LogEntry struct {
@@ -93,4 +107,11 @@ const (
 	CallbackStatusPending   = "PENDING"
 	CallbackStatusDelivered = "DELIVERED"
 	CallbackStatusFailed    = "FAILED"
+)
+
+// Result artifact status values persisted in executions.result_status.
+const (
+	ResultStatusMissing = "MISSING"
+	ResultStatusInvalid = "INVALID"
+	ResultStatusValid   = "VALID"
 )

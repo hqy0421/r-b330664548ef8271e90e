@@ -148,6 +148,12 @@ func (d *Dispatcher) buildPayload(execution *store.Execution) []byte {
 		Duration:    duration,
 		Timestamp:   time.Now().UTC(),
 	}
+	if execution.ResultStatus != nil {
+		payload.ResultStatus = *execution.ResultStatus
+	}
+	if execution.ResultError != nil {
+		payload.ResultError = *execution.ResultError
+	}
 
 	data, _ := json.Marshal(payload)
 	return data

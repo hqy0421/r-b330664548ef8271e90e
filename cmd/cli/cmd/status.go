@@ -86,6 +86,14 @@ func printStatus(cmd *cobra.Command, execution *api.ExecutionResponse) {
 		cmd.Printf("%sFinished:%s    %s\n", colorDim, colorReset, formatTimeWithRelative(execution.CompletedAt))
 	}
 
+	// Result artifact state: missing / invalid / valid are distinct outcomes.
+	if execution.ResultStatus != "" {
+		cmd.Printf("%sArtifact:%s    %s\n", colorDim, colorReset, colorizeArtifactStatus(execution.ResultStatus))
+	}
+	if execution.ResultError != nil && *execution.ResultError != "" {
+		cmd.Printf("%sArtifact Err:%s %s%s%s\n", colorDim, colorReset, colorRed, *execution.ResultError, colorReset)
+	}
+
 	// Result (if present)
 	if len(execution.Result) > 0 {
 		var pretty json.RawMessage
@@ -143,6 +151,19 @@ func colorizeStatus(status string) string {
 		return icon + " " + colorYellow + status + colorReset
 	case "PENDING":
 		return icon + " " + colorCyan + status + colorReset
+	default:
+		return status
+	}
+}
+
+func colorizeArtifactStatus(status string) string {
+	switch status {
+	case "VALID":
+		return colorGreen + "✓ VALID" + colorReset
+	case "INVALID":
+		return colorRed + "✗ INVALID" + colorReset
+	case "MISSING":
+		return colorYellow + "◌ MISSING" + colorReset
 	default:
 		return status
 	}

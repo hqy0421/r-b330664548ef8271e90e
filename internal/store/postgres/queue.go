@@ -140,8 +140,17 @@ func (s *Store) DequeueBatch(ctx context.Context, tenantIDs []uuid.UUID, limit i
 }
 
 // Complete handles a successful job execution.
-func (s *Store) Complete(ctx context.Context, tx store.DBTransaction, executionID uuid.UUID, exitCode int, result json.RawMessage) error {
+//
+// It persists the artifact outcome alongside the terminal status. Callers must
+// only pass a VALID artifact here; an artifact that is MISSING or INVALID while
+// required must be routed to FailArtifact so it is never published as success.
+func (s *Store) Complete(ctx context.Context, tx store.DBTransaction, executionID uuid.UUID, exitCode int, result store.ResultRecord) error {
 	executor := s.getExecutor(tx)
+
+	var data interface{}
+	if len(result.Data) > 0 {
+		data = []byte(result.Data)
+	}
 
 	// Delete from Queue
 	_, err := executor.ExecContext(ctx, "DELETE FROM execution_queue WHERE execution_id = $1", executionID)
@@ -151,10 +160,14 @@ func (s *Store) Complete(ctx context.Context, tx store.DBTransaction, executionI
 
 	// Update History
 	_, err = executor.ExecContext(ctx, `
-		UPDATE executions 
-		SET status = $1, exit_code = $2, result = $3, finished_at = NOW()
-		WHERE id = $4
-	`, store.ExecutionStatusCompleted, exitCode, result, executionID)
+		UPDATE executions
+		SET status = $1, exit_code = $2, result = $3, finished_at = NOW(),
+		    result_status = $4, result_error = $5, result_hash = $6, result_bytes = $7
+		WHERE id = $8
+	`, store.ExecutionStatusCompleted, exitCode, data,
+		nullableString(result.Status), nullableString(result.Reason),
+		nullableString(result.Hash), nullableInt(result.Bytes),
+		executionID)
 
 	return err
 }
@@ -216,6 +229,45 @@ func (s *Store) Fail(ctx context.Context, tx store.DBTransaction, executionID uu
 	return err
 }
 
+// FailArtifact handles a terminal failure caused by an unacceptable result
+// artifact.
+//
+// Unlike Fail, this never retries: the job ran to completion and produced the
+// same bytes it would produce again, so a retry would loop forever without
+// changing the outcome. The execution is moved straight to the DLQ for operator
+// inspection and the artifact verdict is recorded.
+func (s *Store) FailArtifact(ctx context.Context, tx store.DBTransaction, executionID uuid.UUID, exitCode *int, reason string, artifact store.ResultRecord) error {
+	executor := s.getExecutor(tx)
+
+	// Move to DLQ if the execution is still queued. If it is not (already gone),
+	// we still record the terminal state below.
+	_, err := executor.ExecContext(ctx,
+		`INSERT INTO execution_dlq (execution_id, tenant_id, payload, error_message, attempts, failed_at)
+		 SELECT execution_id, tenant_id, payload, $1, attempt, NOW()
+		 FROM execution_queue WHERE execution_id = $2`,
+		reason, executionID,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to move artifact-failed execution to DLQ: %w", err)
+	}
+
+	_, err = executor.ExecContext(ctx, "DELETE FROM execution_queue WHERE execution_id = $1", executionID)
+	if err != nil {
+		return fmt.Errorf("failed to delete artifact-failed execution from queue: %w", err)
+	}
+
+	_, err = executor.ExecContext(ctx, `
+		UPDATE executions
+		SET status = $1, exit_code = $2, error_message = $3, finished_at = NOW(),
+		    result_status = $4, result_error = $5, result_hash = $6, result_bytes = $7
+		WHERE id = $8
+	`, store.ExecutionStatusFailed, exitCode, reason,
+		nullableString(artifact.Status), nullableString(artifact.Reason),
+		nullableString(artifact.Hash), nullableInt(artifact.Bytes),
+		executionID)
+	return err
+}
+
 // SetVisibleAfter extends the heartbeat.
 func (s *Store) SetVisibleAfter(ctx context.Context, tx store.DBTransaction, executionID uuid.UUID, visibleAfter time.Time) error {
 	executor := s.getExecutor(tx)
@@ -244,4 +296,22 @@ func (s *Store) getExecutor(tx store.DBTransaction) store.DBTransaction {
 		return tx
 	}
 	return s.db
+}
+
+// nullableString maps an empty string to SQL NULL so unset artifact fields
+// stay NULL rather than becoming empty strings.
+func nullableString(v string) interface{} {
+	if v == "" {
+		return nil
+	}
+	return v
+}
+
+// nullableInt maps a zero size to SQL NULL. Zero is never a valid artifact size
+// (an empty artifact is MISSING), so 0 unambiguously means "unset".
+func nullableInt(v int) interface{} {
+	if v == 0 {
+		return nil
+	}
+	return v
 }

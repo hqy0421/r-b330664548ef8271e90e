@@ -37,7 +37,7 @@ jobplane allows teams to define background jobs, enqueue executions, and run the
 
 - **Multi-Tenant** – Every operation scoped by `tenant_id`, per-tenant rate limiting and concurrency controls
 - **Pluggable Runtimes** – Supports **Kubernetes Jobs**, Docker containers, and local processes (`exec`)
-- **Structured Result Collection** – Jobs write `result.json`; results are persisted as JSONB in the database
+- **Structured Result Collection** – Jobs write `result.json`; results are persisted as JSONB and validated against an optional per-job result contract
 - **Scheduled Execution** – Schedule jobs to run at a specific future time (RFC3339)
 - **Priority Queues** – Prioritize critical workloads (Critical, High, Normal, Low)
 - **Dead Letter Queue (DLQ)** – Automatic handling, inspection, and retry of permanently failed jobs
@@ -135,7 +135,68 @@ Jobs can write structured results that are persisted with the execution:
 ./bin/jobctl status <execution-id>
 ```
 
-Results are stored as JSONB and returned via the `GET /executions/{id}` endpoint. Max result size: 1MB.
+Results are stored as JSONB and returned via the `GET /executions/{id}` endpoint.
+
+### Result Contracts
+
+Operators can declare, at job-creation time, what a valid artifact must look like.
+The worker and the controller both evaluate the artifact, and every execution records
+an **artifact status** separately from the terminal execution status:
+
+| `result_status` | Meaning |
+|-----------------|---------|
+| `MISSING` | No `result.json` was produced (or the runtime exposes no result directory) |
+| `INVALID` | A file exists but is empty, oversized, not valid JSON, or fails the contract |
+| `VALID` | A readable, contract-conforming JSON artifact was confirmed (SHA-256 hash recorded) |
+
+A contract is an optional JSON object stored on the job:
+
+```json
+{
+  "required": true,
+  "max_bytes": 65536,
+  "schema": {
+    "type": "object",
+    "required": ["score"],
+    "properties": {
+      "score": {"type": "integer", "minimum": 0, "maximum": 100},
+      "label": {"type": "string", "enum": ["ok", "bad"]}
+    }
+  }
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `required` | When `true`, the execution is only reported SUCCEEDED once a `VALID` artifact is confirmed |
+| `max_bytes` | Per-artifact size cap (default 1 MiB, hard limit 8 MiB) |
+| `schema` | Supported JSON-Schema subset: `type`, `required`, `properties`, `items`, `enum`, `minimum`, `maximum` |
+
+Semantics:
+
+- **No contract** (or `required: false`) — the existing success semantics are preserved.
+  A missing or invalid artifact is recorded (`result_status`, `result_error`) but the
+  execution still reaches `SUCCEEDED`; no artifact data is published for non-`VALID` results.
+- **`required: true`** — a `MISSING`/`INVALID` artifact is a **terminal** failure: the
+  execution is marked `FAILED` with a `result_error` stating the reason, and it is routed
+  to the DLQ without retrying (a malformed artifact would fail identically on every attempt).
+- **Idempotent result submission** — a retried worker acknowledgement for an already-finalized
+  execution returns `200` when it matches the recorded outcome, and `409 Conflict` when it
+  would publish a different artifact. The same execution therefore never exposes two
+  different results.
+
+```bash
+# Create a job whose execution must produce a valid score artifact
+./bin/jobctl create --name "scored" --image "exec" \
+  -c "bash" -c "-c" -c 'echo {"score":61} > result.json' \
+  --result-contract '{"required":true,"schema":{"type":"object","required":["score"],"properties":{"score":{"type":"integer"}}}}'
+
+# Or load the contract from a file (mutually exclusive with --result-contract)
+./bin/jobctl submit --name "scored" --image "exec" -c "bash" -c "-c" -c 'echo {"score":61} > result.json' \
+  --result-file contract.json
+```
+
+`jobctl status` prints the artifact state alongside the execution status.
 
 ### Schedule a Job
 

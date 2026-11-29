@@ -25,6 +25,8 @@ Example:
 		command, _ := flags.GetStringArray("command")
 		timeout, _ := flags.GetInt("timeout")
 		priority, _ := flags.GetInt("priority")
+		contractJSON, _ := flags.GetString("result-contract")
+		resultFile, _ := flags.GetString("result-file")
 
 		url := viper.GetString("url")
 		token := viper.GetString("token")
@@ -49,6 +51,12 @@ Example:
 			return
 		}
 
+		contract, err := readResultContract(contractJSON, resultFile)
+		if err != nil {
+			cmd.Printf("Error: %v\n", err)
+			return
+		}
+
 		client := NewJobClient(url, token)
 
 		// Step 1: Create the job
@@ -58,6 +66,7 @@ Example:
 			Command:        command,
 			DefaultTimeout: timeout,
 			Priority:       priority,
+			ResultContract: contract,
 		}
 
 		createResult, err := client.CreateJob(createReq)
@@ -93,6 +102,8 @@ func init() {
 	flags.StringArrayP("command", "c", []string{}, "Command to execute (required)")
 	flags.Int("timeout", 0, "Default timeout in seconds (optional)")
 	flags.IntP("priority", "p", 0, "Job priority (higher is more urgent)")
+	flags.String("result-contract", "", "Inline JSON result contract (see docs)")
+	flags.String("result-file", "", "Path to a JSON file containing the result contract")
 
 	rootCmd.AddCommand(submitCmd)
 }

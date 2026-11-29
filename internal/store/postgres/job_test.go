@@ -42,7 +42,7 @@ func TestCreateJob_Success(t *testing.T) {
 	tx, _ := store.db.Begin()
 
 	mock.ExpectExec(`INSERT INTO jobs`).
-		WithArgs(job.ID, job.TenantID, job.Name, job.Image, cmdJSON, job.DefaultTimeout, job.Priority, job.CallbackURL, job.CallbackHeaders, job.CreatedAt).
+		WithArgs(job.ID, job.TenantID, job.Name, job.Image, cmdJSON, job.DefaultTimeout, job.Priority, job.CallbackURL, job.CallbackHeaders, job.ResultContract, job.CreatedAt).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	err := store.CreateJob(ctx, tx, job)
@@ -78,7 +78,7 @@ func TestCreateJob_WithoutCallback(t *testing.T) {
 	tx, _ := store.db.Begin()
 
 	mock.ExpectExec(`INSERT INTO jobs`).
-		WithArgs(job.ID, job.TenantID, job.Name, job.Image, cmdJSON, job.DefaultTimeout, job.Priority, nil, []byte(nil), job.CreatedAt).
+		WithArgs(job.ID, job.TenantID, job.Name, job.Image, cmdJSON, job.DefaultTimeout, job.Priority, nil, []byte(nil), job.ResultContract, job.CreatedAt).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	err := store.CreateJob(ctx, tx, job)
@@ -135,12 +135,12 @@ func TestGetJobByID_Success(t *testing.T) {
 	cmd := []string{"python", "train.py", "--epochs=10"}
 	cmdJSON, _ := json.Marshal(cmd)
 
-	mock.ExpectQuery(`SELECT \* FROM jobs WHERE id = \$1`).
+	mock.ExpectQuery(`SELECT id, tenant_id, name, image, default_command, default_timeout,`).
 		WithArgs(jobID).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "tenant_id", "name", "image", "default_command",
-			"default_timeout", "priority", "created_at", "callback_url", "callback_headers",
-		}).AddRow(jobID, tenantID, "train-model", "ml:latest", cmdJSON, 600, 75, createdAt, callbackURL, callbackHeaders))
+			"default_timeout", "priority", "created_at", "callback_url", "callback_headers", "result_contract",
+		}).AddRow(jobID, tenantID, "train-model", "ml:latest", cmdJSON, 600, 75, createdAt, callbackURL, callbackHeaders, nil))
 
 	job, err := store.GetJobByID(ctx, jobID)
 	if err != nil {
@@ -192,12 +192,12 @@ func TestGetJobByID_WithoutCallback(t *testing.T) {
 	tenantID := uuid.New()
 	createdAt := time.Now().Truncate(time.Second)
 
-	mock.ExpectQuery(`SELECT \* FROM jobs WHERE id = \$1`).
+	mock.ExpectQuery(`SELECT id, tenant_id, name, image, default_command, default_timeout,`).
 		WithArgs(jobID).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "tenant_id", "name", "image", "default_command",
-			"default_timeout", "priority", "created_at", "callback_url", "callback_headers",
-		}).AddRow(jobID, tenantID, "simple-job", "alpine:latest", []byte(`["echo","hello"]`), 60, 0, createdAt, nil, []byte(nil)))
+			"default_timeout", "priority", "created_at", "callback_url", "callback_headers", "result_contract",
+		}).AddRow(jobID, tenantID, "simple-job", "alpine:latest", []byte(`["echo","hello"]`), 60, 0, createdAt, nil, []byte(nil), nil))
 
 	job, err := store.GetJobByID(ctx, jobID)
 	if err != nil {
@@ -223,7 +223,7 @@ func TestGetJobByID_NotFound(t *testing.T) {
 	ctx := context.Background()
 	jobID := uuid.New()
 
-	mock.ExpectQuery(`SELECT \* FROM jobs WHERE id = \$1`).
+	mock.ExpectQuery(`SELECT id, tenant_id, name, image, default_command, default_timeout,`).
 		WithArgs(jobID).
 		WillReturnError(sql.ErrNoRows)
 
@@ -249,12 +249,12 @@ func TestGetJobByID_EmptyCommand(t *testing.T) {
 	tenantID := uuid.New()
 	createdAt := time.Now().Truncate(time.Second)
 
-	mock.ExpectQuery(`SELECT \* FROM jobs WHERE id = \$1`).
+	mock.ExpectQuery(`SELECT id, tenant_id, name, image, default_command, default_timeout,`).
 		WithArgs(jobID).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "tenant_id", "name", "image", "default_command",
-			"default_timeout", "priority", "created_at", "callback_url", "callback_headers",
-		}).AddRow(jobID, tenantID, "no-cmd-job", "alpine:latest", []byte(nil), 60, 0, createdAt, nil, []byte(nil)))
+			"default_timeout", "priority", "created_at", "callback_url", "callback_headers", "result_contract",
+		}).AddRow(jobID, tenantID, "no-cmd-job", "alpine:latest", []byte(nil), 60, 0, createdAt, nil, []byte(nil), nil))
 
 	job, err := store.GetJobByID(ctx, jobID)
 	if err != nil {

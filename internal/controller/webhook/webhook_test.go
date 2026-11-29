@@ -454,6 +454,30 @@ func TestBuildPayload_FailedExecution(t *testing.T) {
 	}
 }
 
+func TestBuildPayload_ArtifactState(t *testing.T) {
+	dispatcher := NewDispatcher(&mockCallbackStore{})
+	execution := testExecution("http://example.com")
+	execution.Status = store.ExecutionStatusFailed
+	invalid := store.ResultStatusInvalid
+	reason := "required result artifact not satisfied: result.json not found"
+	execution.ResultStatus = &invalid
+	execution.ResultError = &reason
+
+	data := dispatcher.buildPayload(execution)
+
+	var payload api.WebhookPayload
+	if err := json.Unmarshal(data, &payload); err != nil {
+		t.Fatalf("failed to unmarshal: %v", err)
+	}
+
+	if payload.ResultStatus != store.ResultStatusInvalid {
+		t.Errorf("got result_status %q, want %q", payload.ResultStatus, store.ResultStatusInvalid)
+	}
+	if payload.ResultError != reason {
+		t.Errorf("got result_error %q, want %q", payload.ResultError, reason)
+	}
+}
+
 func TestBuildPayload_NoDuration(t *testing.T) {
 	dispatcher := NewDispatcher(&mockCallbackStore{})
 	execution := testExecution("http://example.com")

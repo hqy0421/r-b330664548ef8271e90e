@@ -9,7 +9,13 @@ import (
 )
 
 func (s *Store) GetExecutionByID(ctx context.Context, id uuid.UUID) (*store.Execution, error) {
-	query := "SELECT * FROM executions WHERE id = $1"
+	query := `
+		SELECT id, job_id, tenant_id, status, priority, attempt, exit_code,
+		       error_message, retried_from, created_at, scheduled_at, started_at,
+		       finished_at, result, callback_url, callback_headers, callback_status,
+		       result_status, result_error, result_hash, result_bytes
+		FROM executions WHERE id = $1
+	`
 
 	var execution store.Execution
 
@@ -20,6 +26,7 @@ func (s *Store) GetExecutionByID(ctx context.Context, id uuid.UUID) (*store.Exec
 		&execution.CreatedAt, &execution.ScheduledAt, &execution.StartedAt,
 		&execution.CompletedAt, &execution.Result,
 		&execution.CallbackURL, &execution.CallbackHeaders, &execution.CallbackStatus,
+		&execution.ResultStatus, &execution.ResultError, &execution.ResultHash, &execution.ResultBytes,
 	)
 	if err != nil {
 		return nil, err

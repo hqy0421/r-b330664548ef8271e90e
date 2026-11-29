@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,7 +57,7 @@ func (m *MockQueue) DequeueBatch(ctx context.Context, tenantIDs []uuid.UUID, lim
 	return nil, nil
 }
 
-func (m *MockQueue) Complete(ctx context.Context, tx store.DBTransaction, executionID uuid.UUID, exitCode int) error {
+func (m *MockQueue) Complete(ctx context.Context, tx store.DBTransaction, executionID uuid.UUID, exitCode int, result store.ResultRecord) error {
 	return nil
 }
 
@@ -89,8 +91,9 @@ func (m *MockRuntime) Start(ctx context.Context, opts runtime.StartOptions) (run
 
 // MockHandle implements runtime.Handle for testing.
 type MockHandle struct {
-	WaitFunc func(ctx context.Context) (runtime.ExitResult, error)
-	StopFunc func(ctx context.Context) error
+	WaitFunc      func(ctx context.Context) (runtime.ExitResult, error)
+	StopFunc      func(ctx context.Context) error
+	ResultDirFunc func() string
 }
 
 func (m *MockHandle) Wait(ctx context.Context) (runtime.ExitResult, error) {
@@ -112,6 +115,9 @@ func (m *MockHandle) StreamLogs(ctx context.Context) (io.ReadCloser, error) {
 }
 
 func (m *MockHandle) ResultDir() string {
+	if m.ResultDirFunc != nil {
+		return m.ResultDirFunc()
+	}
 	return "/"
 }
 
@@ -706,6 +712,153 @@ func TestProcessItem_Success(t *testing.T) {
 	}
 	if queue.CompleteCalls[0].ExitCode != 0 {
 		t.Errorf("expected exit code 0, got %d", queue.CompleteCalls[0].ExitCode)
+	}
+}
+
+// processItemWithArtifact runs a single execution whose runtime produces the
+// given result.json contents (empty string means no file) and returns the
+// result request the worker sent to the controller.
+func processItemWithArtifact(t *testing.T, contract json.RawMessage, artifact string) api.ExecutionResultRequest {
+	t.Helper()
+
+	execID := uuid.New()
+	jobID := uuid.New()
+	payload, _ := json.Marshal(store.Job{
+		ID:             jobID,
+		Image:          "test:latest",
+		Command:        []string{"echo", "hello"},
+		ResultContract: contract,
+	})
+
+	var captured api.ExecutionResultRequest
+	done := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Path, "/result") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		w.WriteHeader(http.StatusOK)
+		close(done)
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	if artifact != "" {
+		if err := os.WriteFile(filepath.Join(dir, "result.json"), []byte(artifact), 0o644); err != nil {
+			t.Fatalf("write artifact: %v", err)
+		}
+	}
+
+	mockRuntime := &MockRuntime{
+		StartFunc: func(ctx context.Context, opts runtime.StartOptions) (runtime.Handle, error) {
+			return &MockHandle{
+				WaitFunc: func(ctx context.Context) (runtime.ExitResult, error) {
+					return runtime.ExitResult{ExitCode: 0}, nil
+				},
+				ResultDirFunc: func() string { return dir },
+			}, nil
+		},
+	}
+
+	agent := New(mockRuntime, AgentConfig{ControllerURL: server.URL}, nil)
+	agent.processItem(context.Background(), execID, payload)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not report a result")
+	}
+	return captured
+}
+
+func TestProcessItem_OptionalArtifactMissing(t *testing.T) {
+	// No contract at all: existing jobs keep success semantics.
+	req := processItemWithArtifact(t, nil, "")
+	if req.Error != "" {
+		t.Errorf("optional artifact must not fail the job, got error %q", req.Error)
+	}
+	if req.ExitCode == nil || *req.ExitCode != 0 {
+		t.Errorf("expected exit code 0, got %v", req.ExitCode)
+	}
+	if req.ResultStatus != "MISSING" {
+		t.Errorf("expected result_status MISSING, got %q", req.ResultStatus)
+	}
+	if len(req.Result) != 0 {
+		t.Error("missing artifact must not publish data")
+	}
+}
+
+func TestProcessItem_OptionalArtifactInvalid(t *testing.T) {
+	// Invalid artifact without a contract: recorded, but still a success.
+	req := processItemWithArtifact(t, nil, `{not json`)
+	if req.Error != "" {
+		t.Errorf("optional artifact must not fail the job, got error %q", req.Error)
+	}
+	if req.ResultStatus != "INVALID" {
+		t.Errorf("expected result_status INVALID, got %q", req.ResultStatus)
+	}
+	if req.ResultReason == "" {
+		t.Error("expected a reason for the invalid artifact")
+	}
+	if len(req.Result) != 0 {
+		t.Error("invalid artifact must not publish data")
+	}
+}
+
+func TestProcessItem_RequiredArtifactValid(t *testing.T) {
+	contract := json.RawMessage(`{"required": true, "schema": {"type": "object", "required": ["score"], "properties": {"score": {"type": "integer"}}}}`)
+	req := processItemWithArtifact(t, contract, `{"score": 42}`)
+
+	if req.Error != "" {
+		t.Errorf("unexpected error: %q", req.Error)
+	}
+	if req.ResultStatus != "VALID" {
+		t.Errorf("expected result_status VALID, got %q", req.ResultStatus)
+	}
+	var got, want map[string]int
+	if err := json.Unmarshal(req.Result, &got); err != nil {
+		t.Fatalf("published data is not JSON: %v", err)
+	}
+	_ = json.Unmarshal([]byte(`{"score": 42}`), &want)
+	if got["score"] != want["score"] {
+		t.Errorf("expected artifact data to be published, got %s", req.Result)
+	}
+}
+
+func TestProcessItem_RequiredArtifactMissing(t *testing.T) {
+	contract := json.RawMessage(`{"required": true}`)
+	req := processItemWithArtifact(t, contract, "")
+
+	if req.Error == "" {
+		t.Fatal("required artifact missing must fail the job")
+	}
+	if !strings.HasPrefix(req.Error, "required result artifact not satisfied:") {
+		t.Errorf("expected contract failure message, got %q", req.Error)
+	}
+	if req.ExitCode == nil || *req.ExitCode != 0 {
+		t.Errorf("expected exit code 0 (the job ran), got %v", req.ExitCode)
+	}
+	if req.ResultStatus != "MISSING" {
+		t.Errorf("expected result_status MISSING, got %q", req.ResultStatus)
+	}
+	if len(req.Result) != 0 {
+		t.Error("missing required artifact must not publish data")
+	}
+}
+
+func TestProcessItem_RequiredArtifactViolatesSchema(t *testing.T) {
+	contract := json.RawMessage(`{"required": true, "schema": {"type": "object", "required": ["score"]}}`)
+	req := processItemWithArtifact(t, contract, `{"other": 1}`)
+
+	if req.Error == "" {
+		t.Fatal("schema violation must fail the job")
+	}
+	if req.ResultStatus != "INVALID" {
+		t.Errorf("expected result_status INVALID, got %q", req.ResultStatus)
+	}
+	if !strings.Contains(req.ResultReason, "score") {
+		t.Errorf("reason should name the missing property, got %q", req.ResultReason)
 	}
 }
 

@@ -12,8 +12,8 @@ import (
 // It converts the command slice into a JSON array for storage.
 func (s *Store) CreateJob(ctx context.Context, tx store.DBTransaction, job *store.Job) error {
 	query := `
-		INSERT INTO jobs (id, tenant_id, name, image, default_command, default_timeout, priority, callback_url, callback_headers, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		INSERT INTO jobs (id, tenant_id, name, image, default_command, default_timeout, priority, callback_url, callback_headers, result_contract, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 	`
 	cmdJson, err := json.Marshal(job.Command)
 	if err != nil {
@@ -30,18 +30,28 @@ func (s *Store) CreateJob(ctx context.Context, tx store.DBTransaction, job *stor
 		job.Priority,
 		job.CallbackURL,
 		job.CallbackHeaders,
+		job.ResultContract,
 		job.CreatedAt,
 	)
 	return err
 }
 
 // GetJobByID retrieves a job by its ID.
+//
+// It selects columns explicitly (rather than SELECT *) because the column order
+// is an implementation detail of the schema and jobplane has added columns to
+// jobs over time.
 func (s *Store) GetJobByID(ctx context.Context, id uuid.UUID) (*store.Job, error) {
-	query := "SELECT * FROM jobs WHERE id = $1"
+	query := `
+		SELECT id, tenant_id, name, image, default_command, default_timeout,
+		       priority, created_at, callback_url, callback_headers, result_contract
+		FROM jobs WHERE id = $1
+	`
 
 	var job store.Job
 	var cmdJSON []byte
 	var callbackHeaders *[]byte
+	var resultContract *[]byte
 
 	err := s.db.QueryRowContext(ctx, query, id).Scan(
 		&job.ID,
@@ -54,6 +64,7 @@ func (s *Store) GetJobByID(ctx context.Context, id uuid.UUID) (*store.Job, error
 		&job.CreatedAt,
 		&job.CallbackURL,
 		&callbackHeaders,
+		&resultContract,
 	)
 	if err != nil {
 		return nil, err
@@ -61,6 +72,9 @@ func (s *Store) GetJobByID(ctx context.Context, id uuid.UUID) (*store.Job, error
 
 	if callbackHeaders != nil {
 		job.CallbackHeaders = *callbackHeaders
+	}
+	if resultContract != nil {
+		job.ResultContract = *resultContract
 	}
 
 	if len(cmdJSON) > 0 {
